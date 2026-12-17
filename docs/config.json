@@ -249,13 +249,13 @@
           "label": "Stream Events",
           "to": "chat/stream-events",
           "addedAt": "2026-08-26",
-          "updatedAt": "2026-12-16"
+          "updatedAt": "2026-12-17"
         },
         {
           "label": "Subagents",
           "to": "chat/subagents",
           "addedAt": "2026-09-21",
-          "updatedAt": "2026-12-16"
+          "updatedAt": "2026-12-17"
         },
         {
           "label": "Subagents: Advanced",

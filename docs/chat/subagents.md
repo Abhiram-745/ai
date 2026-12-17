@@ -385,6 +385,8 @@ export function CleanupPanel() {
 
 While the child waits, its card has `status: 'suspended'` and `interruptIds`. After you approve, the card shows the tool result and the reply of the child. Client tools in a child work the same way.
 
+If a routed child fails while a sibling waits, `chat()` stops the sibling. Its card gets `status: 'error'` with the error `Stopped`, and loses its `interruptIds`. The run ends with the error of the failed child.
+
 How the resume continues:
 
 - With a router, the resume uses the plan that the router picked in the first run. It does not call the router again. If the router gave an agent of that plan an input, the resume fails.

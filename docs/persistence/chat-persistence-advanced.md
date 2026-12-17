@@ -19,6 +19,13 @@ Save these three fields on the child run. `createOrResume` writes them on the fi
 
 A child that waits for an approval comes back with `status: 'suspended'`, and its interrupt stays pending. The reloaded client can answer it, and the next run continues that child.
 
+A tool call that waits for an approval comes back as `approval-requested`, with its `approval`. This is true for a call in the card of a child, and for a call of the parent itself.
+
+When a routed child fails, the run fails too. The reload then shows the same as the live chat:
+
+- The stored host message keeps `metadata.tanstack.stopReason: 'error'`.
+- A sibling that waited for an answer was stopped. Its card comes back with `status: 'error'` and the error `Stopped`, and with no `interruptIds`.
+
 A tool call can start a child. Then the card sits on the message with that tool call. `reconstructChat` finds the parent run with `listByThread`, so implement that method too.
 
 Put `withPersistence` on the parent `chat()` only. The parent stores the child runs. If a child also has `withPersistence`, it stores the same child a second time, and its interrupt records conflict with the records of the parent.

@@ -360,6 +360,7 @@ const { messages } = useChat({
 
 - The events of the child carry `subagentRunId`.
 - A child that waits for an interrupt ends with `SUBAGENT_FINISHED` and `outcome: { type: 'suspended' }`.
+- If a routed child fails, each sibling that waits gets `SUBAGENT_ERROR` with the message `Stopped`. Then the run ends with `RUN_ERROR`.
 - In request messages, each message of the child carries `subagentRunId`.
 
 See [Subagents](./subagents).

@@ -35,23 +35,25 @@
  * parent's messages.
  *
  * Reload equals live: for every chat() run with native subagents (no, one or
- * two children; routed, handed off to main, or started by agent tool calls,
- * after which main may call a server tool; a child that thinks, calls a
- * tool, routes to a grandchild or streams its own chunks; a child that
- * throws, fails after some text, or waits for the user's approval or for the
- * client to run a tool; main that waits for an approval), `reconstructChat`
- * equals the live chat (decisions by Alem Tuzlak, GitHub AlemTuzlak,
- * 2026-12-16, SL1, widened 2026-12-17). A handoff is one message with the
- * cards on the parent's answer, or on the host row when no answer shows; a
- * routed run's host message has the id chat() sends, live and stored; a card
- * started by a tool call sits on the call's message, before the tool
- * results, in start order (decisions, 2026-12-16). Agent tool calls run
+ * two children; routed, handed off to main, or started by agent tool calls
+ * in one model call or each in its own, after which main may call a server
+ * tool; a child that thinks, calls a tool, routes to a grandchild or streams
+ * its own chunks; a child that throws, fails after some text, or waits for
+ * the user's approval or for the client to run a tool, beside children that
+ * answer, fail or wait; main that waits for an approval, alone or after its
+ * children), `reconstructChat` equals the live chat (decisions by Alem
+ * Tuzlak, GitHub AlemTuzlak, 2026-12-16, SL1, widened 2026-12-17). A handoff
+ * is one message with the cards on the parent's answer, or on the host row
+ * when no answer shows; a routed run's host message has the id chat() sends,
+ * live and stored; a card started by a tool call sits on the call's message,
+ * before the tool results, in start order (decisions, 2026-12-16). Agent tool calls run
  * together, so a fast child starts before the child of an earlier call. A
  * call that waits for the user's approval shows as live shows it,
  * `approval-requested` with its approval, in a child's card and in main,
  * without ChatClient's extra step; a routed child that fails the run leaves
- * the host row the run's `stopReason: 'error'`, as live (decisions,
- * 2026-12-17).
+ * the host row the run's `stopReason: 'error'`, as live, and stops its
+ * waiting siblings, whose cards end as errors ('Stopped') with no prompt
+ * (decisions, 2026-12-17).
  *
  * Two laws judge stored data that differs from what the run wrote. When
  * chat() did not write a child's thread (it is missing, or its head has no
@@ -71,16 +73,8 @@
  * ids repeat. For the laws on stored data it rewrites the first child's
  * thread after the run, or runs on a run store without `listByParentRun`.
  *
- * Limits: one run per thread, so no resumes. A routed run's children fail
- * or wait, not both: the failure ends the run before its waiting child's
- * interrupt is stored, while live still shows that child waiting. In an
- * interrupted run of agent tool calls every child waits, and main waits for an approval only in a run with
- * no children: the interrupt's MESSAGES_SNAPSHOT moves the live cards after
- * a finished child's tool result, or after main's call, and shows a
- * handoff's host row again. The model calls the agent tools in its first
- * model call: a child that a later call starts has no active run in
- * `StreamProcessor`, so its live card loses `parentRunId`. The comparison
- * leaves out `createdAt` (two clocks), the reload's documented run data
+ * Limits: one run per thread, so no resumes. The comparison leaves out
+ * `createdAt` (two clocks), the reload's documented run data
  * (`metadata.tanstack.run`, and `metadata.tanstack.runId` on a routed host
  * row; decision, 2026-12-16), and the live-only hint of a failed tool result
  * (`metadata.tanstack.state: 'output-error'`; decision, 2026-11-12,
@@ -142,12 +136,17 @@ interface History {
   strategy: 'exclusive' | 'handoff' | 'tool'
   /** The children the run starts; none when the router or the model picks main. */
   children: Array<Child>
+  /** The model calls each agent tool in a model call of its own. */
+  split: boolean
   /**
    * After the agent tool calls, main calls a server tool in a model call of
    * its own, then answers.
    */
   looksUp: boolean
-  /** Main's last model call waits for the user's approval, not an answer. */
+  /**
+   * Main's last model call, alone or after its children, waits for the
+   * user's approval instead of answering.
+   */
   mainWaits: boolean
   /** What main answers: alone, after a handoff, or after the tool calls. */
   mainText: string
@@ -179,72 +178,34 @@ const routerChild: fc.Arbitrary<Child> = fc.record({
   text: fc.constant('done'),
   ends: fc.constant('answers' as const),
 })
-// A routed run's children fail or wait, not both; in an interrupted run of
-// agent tool calls every child waits; main waits only in a run with no
-// children: the law's limits say why.
-const failingRoutedChild = fc.oneof(
-  chatChild(['answers', 'throws', 'errors']),
-  rawChild(['answers', 'throws', 'errors']),
-  routerChild,
-)
-const waitingRoutedChild = fc.oneof(
-  chatChild(['answers', 'approval', 'client']),
-  rawChild(['answers']),
-  routerChild,
-)
-const toolChild = fc.oneof(
-  chatChild(['answers', 'throws', 'errors']),
+// A child answers, fails or waits, in any strategy. A routed child that
+// fails the run stops its waiting siblings.
+const anyChild = fc.oneof(
+  chatChild(['answers', 'throws', 'errors', 'approval', 'client']),
   rawChild(['answers', 'throws', 'errors']),
   routerChild,
 )
 /** The runs, with at least `minLength` children. */
 const runs = (minLength: number): fc.Arbitrary<History> =>
   fc.oneof(
-    ...[failingRoutedChild, waitingRoutedChild].map((child) =>
-      fc.record({
-        strategy: fc.constantFrom('exclusive' as const, 'handoff' as const),
-        children: fc.array(child, { minLength, maxLength: 2 }),
-        looksUp: fc.constant(false),
-        mainWaits: fc.constant(false),
-        mainText: words,
-        userMetadata: fc.boolean(),
-      }),
-    ),
     fc.record({
-      strategy: fc.constant('tool' as const),
-      children: fc.array(toolChild, { minLength, maxLength: 2 }),
-      looksUp: fc.boolean(),
-      mainWaits: fc.constant(false),
-      mainText: words,
-      userMetadata: fc.boolean(),
-    }),
-    fc.record({
-      strategy: fc.constant('tool' as const),
-      children: fc.array(chatChild(['approval', 'client']), {
-        minLength: 1,
-        maxLength: 2,
-      }),
+      strategy: fc.constantFrom('exclusive' as const, 'handoff' as const),
+      children: fc.array(anyChild, { minLength, maxLength: 2 }),
+      split: fc.constant(false),
       looksUp: fc.constant(false),
-      mainWaits: fc.constant(false),
+      mainWaits: fc.boolean(),
       mainText: words,
       userMetadata: fc.boolean(),
     }),
-    ...(minLength > 0
-      ? []
-      : [
-          fc.record({
-            strategy: fc.constantFrom(
-              'exclusive' as const,
-              'handoff' as const,
-              'tool' as const,
-            ),
-            children: fc.array(routerChild, { maxLength: 0 }),
-            looksUp: fc.constant(false),
-            mainWaits: fc.constant(true),
-            mainText: words,
-            userMetadata: fc.boolean(),
-          }),
-        ]),
+    fc.record({
+      strategy: fc.constant('tool' as const),
+      children: fc.array(anyChild, { minLength, maxLength: 2 }),
+      split: fc.boolean(),
+      looksUp: fc.boolean(),
+      mainWaits: fc.boolean(),
+      mainText: words,
+      userMetadata: fc.boolean(),
+    }),
   )
 const history = runs(0)
 
@@ -267,28 +228,48 @@ const STATES = [
   'main calls a server tool after its agents',
   'main waits for an approval',
   'a routed child fails the run',
+  'agent tool calls in model calls of their own',
+  'an agent tool call child waits beside one that finishes',
+  'a routed child waits while another fails the run',
+  'main waits after a handoff',
+  'main waits after its agents',
 ] as const
 
 function reachedStates(plan: History): Array<string> {
   const states: Array<string> = []
-  const some = (test: (child: Child) => boolean) => plan.children.some(test)
+  const children = started(plan)
+  const some = (test: (child: Child) => boolean) => children.some(test)
+  const mainWaits = plan.mainWaits && mainRuns(plan)
   if (plan.strategy === 'handoff') states.push(STATES[0])
   if (plan.strategy === 'exclusive') states.push(STATES[1])
-  if (plan.children.length === 2) states.push(STATES[2])
+  if (children.length === 2) states.push(STATES[2])
   if (some((c) => c.kind === 'router')) states.push(STATES[3])
   if (some((c) => c.thinks)) states.push(STATES[4])
   if (some((c) => c.callsTool)) states.push(STATES[5])
   if (plan.strategy === 'tool') states.push(STATES[6])
-  if (plan.children.length === 0) states.push(STATES[7])
+  if (children.length === 0) states.push(STATES[7])
   if (some((c) => c.ends === 'throws')) states.push(STATES[8])
   if (some((c) => c.ends === 'errors')) states.push(STATES[9])
   if (some((c) => c.ends === 'approval')) states.push(STATES[10])
   if (some((c) => c.ends === 'client')) states.push(STATES[11])
   if (some((c) => c.kind === 'raw')) states.push(STATES[12])
   if (plan.userMetadata) states.push(STATES[13])
-  if (plan.looksUp && plan.children.length > 0) states.push(STATES[15])
-  if (plan.mainWaits) states.push(STATES[16])
+  if (plan.looksUp && children.length > 0 && !stops(plan))
+    states.push(STATES[15])
+  if (mainWaits) states.push(STATES[16])
   if (failsRun(plan)) states.push(STATES[17])
+  if (plan.split && children.length === 2) states.push(STATES[18])
+  const waitsBesideResult =
+    plan.strategy === 'tool' &&
+    !plan.split &&
+    some(waits) &&
+    some((c) => !waits(c))
+  if (waitsBesideResult) states.push(STATES[19])
+  if (failsRun(plan) && some(waits)) states.push(STATES[20])
+  if (mainWaits && plan.strategy === 'handoff' && children.length > 0)
+    states.push(STATES[21])
+  if (mainWaits && plan.strategy === 'tool' && children.length > 0)
+    states.push(STATES[22])
   return states
 }
 
@@ -303,6 +284,7 @@ const router: Child = { ...answer, kind: 'router' }
 /** A generated run as the base of a constructed one: main answers. */
 const answered = (g: History): History => ({
   ...g,
+  split: false,
   looksUp: false,
   mainWaits: false,
 })
@@ -452,11 +434,71 @@ const constructed = [
     }),
   },
   {
+    name: 'a routed child waits while another fails the run',
+    enters: [
+      STATES[1],
+      STATES[2],
+      STATES[8],
+      STATES[10],
+      STATES[17],
+      STATES[20],
+    ],
+    build: (g: History): History => ({
+      ...answered(g),
+      strategy: 'exclusive',
+      children: [
+        { ...answer, ends: 'approval' },
+        { ...answer, ends: 'throws' },
+      ],
+    }),
+  },
+  {
+    name: 'an agent tool call child waits beside one that answers',
+    enters: [STATES[6], STATES[2], STATES[10], STATES[19]],
+    build: (g: History): History => ({
+      ...answered(g),
+      strategy: 'tool',
+      children: [answer, { ...answer, ends: 'approval' }],
+    }),
+  },
+  {
+    name: 'the model calls each agent tool in a model call of its own',
+    enters: [STATES[6], STATES[2], STATES[8], STATES[12], STATES[18]],
+    build: (g: History): History => ({
+      ...answered(g),
+      split: true,
+      strategy: 'tool',
+      children: [
+        { ...answer, kind: 'raw', ends: 'throws' },
+        { ...answer, kind: 'raw' },
+      ],
+    }),
+  },
+  {
+    name: 'main waits for an approval after a handoff',
+    enters: [STATES[0], STATES[16], STATES[21]],
+    build: (g: History): History => ({
+      ...answered(g),
+      mainWaits: true,
+      strategy: 'handoff',
+      children: [answer],
+    }),
+  },
+  {
+    name: 'main waits for an approval after its agents',
+    enters: [STATES[6], STATES[16], STATES[22]],
+    build: (g: History): History => ({
+      ...answered(g),
+      mainWaits: true,
+      strategy: 'tool',
+      children: [answer],
+    }),
+  },
+  {
     name: 'main waits for an approval; the router picks main',
     enters: [STATES[1], STATES[7], STATES[16]],
     build: (g: History): History => ({
-      ...g,
-      looksUp: false,
+      ...answered(g),
       mainWaits: true,
       strategy: 'exclusive',
       children: [],
@@ -478,6 +520,21 @@ const fails = (child: Child) =>
 /** A routed child that fails ends the run with a RUN_ERROR. */
 const failsRun = (plan: History) =>
   plan.strategy !== 'tool' && plan.children.some(fails)
+/** The message of the model call that calls agent `i` alone. */
+const callsMessage = (i: number) => `main-calls-${i + 1}`
+/**
+ * The children that start. With each agent tool in a model call of its
+ * own, a waiting child ends the run before the next call starts a child.
+ */
+function started(plan: History) {
+  const stop = plan.split ? plan.children.findIndex(waits) : -1
+  return stop === -1 ? plan.children : plan.children.slice(0, stop + 1)
+}
+/** A waiting child, or a failing routed child, ends the run early. */
+const stops = (plan: History) => started(plan).some(waits) || failsRun(plan)
+/** Main makes its last model call: alone, after a handoff or its agents. */
+const mainRuns = (plan: History) =>
+  plan.children.length === 0 || (plan.strategy !== 'exclusive' && !stops(plan))
 /**
  * The RUN_ERROR messages the run may end with: none, or the cause of one of
  * its failing routed children (which fails first is the children's timing).
@@ -497,16 +554,17 @@ interface Expected {
 }
 
 function model(plan: History): Expected {
-  const cards = plan.children.map((_, i) => childName(i))
+  const cards = started(plan).map((_, i) => childName(i))
   const host = { id: HOST, cards }
-  // Main's answer, unless it is blank, or a child waits or a routed child
-  // fails and ends the run before main answers. A waiting main shows its
-  // call.
-  const [reply] = plan.mainWaits
-    ? [{ id: 'main-answer' }]
-    : plan.mainText.trim() === '' || plan.children.some(waits) || failsRun(plan)
-      ? []
-      : [{ id: 'main-answer', text: plan.mainText }]
+  // Main's answer, unless it is blank or the run ends before main's last
+  // model call. A waiting main shows its call.
+  const [reply] = !mainRuns(plan)
+    ? []
+    : plan.mainWaits
+      ? [{ id: 'main-answer' }]
+      : plan.mainText.trim() === ''
+        ? []
+        : [{ id: 'main-answer', text: plan.mainText }]
   // With no children, main answers alone. A routed run shows its cards on
   // the host message chat() names. A handoff shows them on the parent's
   // answer, or on the host message when no answer shows. Agent tool calls
@@ -517,10 +575,15 @@ function model(plan: History): Expected {
   if (plan.strategy === 'exclusive') return { assistants: [host] }
   if (plan.strategy === 'handoff')
     return { assistants: [reply ? { ...reply, cards } : host] }
+  const calls = plan.split
+    ? cards.map((card, i) => ({ id: callsMessage(i), cards: [card] }))
+    : [{ id: 'main-calls', cards }]
   return {
     assistants: [
-      { id: 'main-calls', cards },
-      ...(plan.looksUp ? [{ id: 'main-lookup', cards: [] }] : []),
+      ...calls,
+      ...(plan.looksUp && mainRuns(plan)
+        ? [{ id: 'main-lookup', cards: [] }]
+        : []),
       ...(reply ? [{ ...reply, cards: [] }] : []),
     ],
   }
@@ -529,16 +592,21 @@ function model(plan: History): Expected {
 /**
  * The text each child saved where a store without `listByParentRun` shows
  * it: on the host row of a routed run, in the result of the child's agent
- * tool call. Only a child that answers saved text: its own words, not a
- * grandchild's. Each piece is trimmed; a blank piece is no text.
+ * tool call. A child saves its own words, not a grandchild's: all it said
+ * when it answers, what it said before it failed on the host row, and none
+ * when it waits or throws, or when its call's result holds only its error.
+ * Each piece is trimmed; a blank piece is no text.
  */
 function savedTexts(plan: History) {
-  return plan.children.flatMap((child, i) => {
+  return started(plan).flatMap((child, i) => {
+    const keeps =
+      child.ends === 'answers' ||
+      (child.ends === 'errors' && plan.strategy !== 'tool')
     const said =
-      child.kind === 'router' || child.ends !== 'answers'
+      child.kind === 'router' || !keeps
         ? []
         : child.kind === 'raw'
-          ? [child.text, 'two', 'three']
+          ? [child.text, `${childName(i)} two`, `${childName(i)} three`]
           : [child.text]
     const pieces = said.map((piece) => piece.trim()).filter(Boolean)
     if (pieces.length === 0) return []
@@ -551,10 +619,14 @@ function savedTexts(plan: History) {
 function recordCard(plan: History) {
   const [child] = plan.children
   const failed = child !== undefined && fails(child)
+  const waiting = child !== undefined && waits(child)
+  // A routed child that fails the run stops its waiting siblings: their run
+  // ends aborted, with no error.
+  const stopped = waiting && failsRun(plan)
   const verb = child?.ends === 'throws' ? 'threw' : 'failed'
   return {
     name: childName(0),
-    status: failed ? 'error' : child && waits(child) ? 'suspended' : 'finished',
+    status: failed || stopped ? 'error' : waiting ? 'suspended' : 'finished',
     parentRunId: RUN_ID,
     ...(failed && { error: { message: `${childName(0)} ${verb}` } }),
   }
@@ -761,7 +833,8 @@ function chatAgent(name: string, spec: Child): DefinedAgent {
 
 /**
  * A child whose `run` streams its own chunks: three messages, the second
- * with app metadata only, the third with none.
+ * with app metadata only, the third with none. Its later words name it, so
+ * each child's saved text is its own.
  */
 function rawAgent(name: string, spec: Child): DefinedAgent {
   return defineAgent({
@@ -772,8 +845,8 @@ function rawAgent(name: string, spec: Child): DefinedAgent {
       return (async function* () {
         await Promise.resolve()
         yield* text(`${name}-raw-1`, spec.text)
-        yield* text(`${name}-raw-2`, 'two', { app: 'x' })
-        yield* text(`${name}-raw-3`, 'three')
+        yield* text(`${name}-raw-2`, `${name} two`, { app: 'x' })
+        yield* text(`${name}-raw-3`, `${name} three`)
         if (spec.ends === 'errors')
           yield { ...at, type: EventType.RUN_ERROR, message: `${name} failed` }
       })()
@@ -810,13 +883,16 @@ function agentOf(spec: Child, i: number): DefinedAgent {
 /** The id of the agent tool call that starts `name`. */
 const callOf = (name: string) => `call-${name}`
 
-/** The model call of main that calls each agent tool, in one message. */
-function agentCalls(agents: Array<DefinedAgent>): Array<StreamChunk> {
+/** The model call of main that calls `agents` in message `messageId`. */
+function agentCalls(
+  agents: Array<DefinedAgent>,
+  messageId: string,
+): Array<StreamChunk> {
   const prompt = JSON.stringify({ prompt: 'Go' })
   return modelCall(
     RUN_ID,
     agents.flatMap((agent) =>
-      toolCall(callOf(agent.name), agent.name, 'main-calls', prompt),
+      toolCall(callOf(agent.name), agent.name, messageId, prompt),
     ),
     'tool_calls',
   )
@@ -900,9 +976,9 @@ async function runAndReload(
   processor.addUserMessage('Go', 'u1', metadata)
   // With no children the agents exist, but the router or the model picks
   // main.
-  const started = plan.children.map(agentOf)
+  const spawned = plan.children.map(agentOf)
   const agents =
-    started.length > 0 ? started : [chatAgent(childName(0), answer)]
+    spawned.length > 0 ? spawned : [chatAgent(childName(0), answer)]
   const answers = [
     modelCall(
       RUN_ID,
@@ -921,12 +997,17 @@ async function runAndReload(
         ),
       ]
     : []
+  // The model calls the agent tools in one message, or each in a model call
+  // of its own.
+  const calls = plan.split
+    ? agents.map((agent, i) => agentCalls([agent], callsMessage(i)))
+    : [agentCalls(agents, 'main-calls')]
   const main = scripted(
-    started.length === 0 || plan.strategy === 'handoff'
+    spawned.length === 0 || plan.strategy === 'handoff'
       ? answers
       : plan.strategy === 'exclusive'
         ? []
-        : [agentCalls(agents), ...lookups, ...answers],
+        : [...calls, ...lookups, ...answers],
   )
   const runErrors: Array<string> = []
   try {
@@ -950,7 +1031,7 @@ async function runAndReload(
           : {
               agents,
               router: () =>
-                started.length === 0
+                spawned.length === 0
                   ? 'main'
                   : agents.map((agent) => agent.name),
               strategy: plan.strategy,
@@ -1251,9 +1332,9 @@ oracleProperty<History, Expected>({
     statement:
       'For every chat() run with native subagents, reconstructChat over the stored thread equals the chat StreamProcessor built live: messages, ids and subagent cards, leaving out createdAt.',
     authority:
-      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16 (SL1): reconstructChat over the stored thread equals the live chat for native subagents, routed or handoff, possibly nested: messages, ids, cards; widened to children started by agent tool calls, whose cards sit where live shows them (before the tool results, in start order); live cards carry parentRunId too. 2026-12-17: widened to interrupted runs, failing and erroring children, and a run with no children; reconstructChat marks a waiting tool call 'approval-requested' with its approval record, in a child's card and in main, so the reloaded chat equals live without ChatClient's extra step; when a routed child fails the run, the recorder stores stopReason: 'error' on the host row, so the reload shows it like live, and failing routed children join SL1.",
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16 (SL1): reconstructChat over the stored thread equals the live chat for native subagents, routed or handoff, possibly nested: messages, ids, cards; widened to children started by agent tool calls, whose cards sit where live shows them (before the tool results, in start order); live cards carry parentRunId too. 2026-12-17: widened to interrupted runs, failing and erroring children, and a run with no children; reconstructChat marks a waiting tool call 'approval-requested' with its approval record, in a child's card and in main, so the reloaded chat equals live without ChatClient's extra step; when a routed child fails the run, the recorder stores stopReason: 'error' on the host row, so the reload shows it like live, and failing routed children join SL1; when a routed run fails, @tanstack/ai settles its waiting children too, so live shows no prompt that nobody can answer, and SL1 covers that mixed case. The exclusions that now match live (a waiting agent-tool run with a finished sibling, a child that a later model call starts, main waiting after its children) are lifted.",
     limits:
-      "One run per thread, so no resumes. A routed run's children fail or wait, not both (the failure ends the run before its waiting child's interrupt is stored, while live still shows that child waiting). In an interrupted run of agent tool calls every child waits, and main waits for an approval only in a run with no children (the interrupt's MESSAGES_SNAPSHOT moves the live cards after a finished child's tool result or after main's call, and shows a handoff's host row again). The model calls the agent tools in its first model call (a child that a later call starts has no active run in StreamProcessor, so its live card loses parentRunId). Left out: createdAt (two clocks), the reload's documented run data (metadata.tanstack.run and the host row's metadata.tanstack.runId; decision, 2026-12-16), and the live-only hint of a failed tool result (metadata.tanstack.state 'output-error'; decision, 2026-11-12, confirmed 2026-12-17).",
+      "One run per thread, so no resumes. Left out: createdAt (two clocks), the reload's documented run data (metadata.tanstack.run and the host row's metadata.tanstack.runId; decision, 2026-12-16), and the live-only hint of a failed tool result (metadata.tanstack.state 'output-error'; decision, 2026-11-12, confirmed 2026-12-17).",
   },
   // The card restore, and the recorder's `startChild`, `saveChild`,
   // `saveParents` and `abort`, which write the run record, the card and the
@@ -1335,6 +1416,46 @@ oracleProperty<History, Expected>({
         restoredAs(trace, (messages) =>
           messages.map((m) => (m.id === HOST ? { ...m, metadata: {} } : m)),
         ),
+    },
+    {
+      name: 'the reload shows a stopped child still waiting',
+      law: RELOAD_EQUALS_LIVE,
+      history: {
+        constructed: 'a routed child waits while another fails the run',
+      },
+      corrupt: (trace) =>
+        restoredAs(trace, (messages) =>
+          cardsAs(messages, (card) =>
+            card.name === childName(0)
+              ? {
+                  ...card,
+                  status: 'suspended',
+                  interruptIds: [`approval_${childName(0)}-ask`],
+                }
+              : card,
+          ),
+        ),
+    },
+    {
+      name: "the reload puts a later call's card on the first call's message",
+      law: RELOAD_EQUALS_LIVE,
+      history: {
+        constructed:
+          'the model calls each agent tool in a model call of its own',
+      },
+      corrupt: (trace) =>
+        restoredAs(trace, (messages) => {
+          const later = messages
+            .find((m) => m.id === callsMessage(1))
+            ?.parts.filter((p) => p.type === 'subagent')
+          return messages.map((m) =>
+            m.id === callsMessage(0)
+              ? { ...m, parts: [...m.parts, ...(later ?? [])] }
+              : m.id === callsMessage(1)
+                ? { ...m, parts: m.parts.filter((p) => p.type !== 'subagent') }
+                : m,
+          )
+        }),
     },
     {
       name: 'the reload puts the cards in the order of the calls',
@@ -1579,7 +1700,7 @@ oracleProperty<RewrittenRun, ReturnType<typeof recordCard>>({
   ],
 })
 
-const SAVED_STATES = [STATES[0], STATES[6], STATES[12]] as const
+const SAVED_STATES = [STATES[0], STATES[6], STATES[12], STATES[17]] as const
 
 oracleProperty<History, ReturnType<typeof savedTexts>>({
   id: 'subagent-reload/saved-text-without-list-by-parent-run',
@@ -1589,7 +1710,7 @@ oracleProperty<History, ReturnType<typeof savedTexts>>({
     authority:
       'docs/persistence/store-reference.md, optional run store methods: without listByParentRun "A reload shows the saved child text, without cards."; docs/persistence/chat-persistence-advanced.md: "If the store has no listByParentRun, a reload shows the saved text without the cards." Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17: a separate law: the reload shows each child\'s saved text, never cards, and never throws.',
     limits:
-      "The runs of reload equals live with subagents. A child's saved text is found by containment, trimmed, in the host row of a routed run or in the result of the child's agent tool call; the host row's layout is not compared. A child that fails or waits saved no text.",
+      "The runs of reload equals live with subagents. A child's saved text is found by containment, trimmed, in the host row of a routed run or in the result of the child's agent tool call; the host row's layout is not compared. A child that waits or throws saved no text, and an agent tool call's child that fails saved only its error.",
   },
   owns: [
     'src/subagent-runs.ts#attachSubagentCards',
@@ -1610,7 +1731,24 @@ oracleProperty<History, ReturnType<typeof savedTexts>>({
         build: (g: History): History => ({
           ...answered(g),
           strategy: 'handoff',
-          children: [{ ...answer, kind: 'raw' }, answer],
+          children: [
+            { ...answer, kind: 'raw', text: 'fast' },
+            { ...answer, text: 'slow' },
+          ],
+        }),
+      },
+      {
+        // The host row first holds the child that answers, then the text
+        // the other child wrote before it failed.
+        name: 'a routed child fails after a lookup and some text, beside one that answers first',
+        enters: [STATES[17]],
+        build: (g: History): History => ({
+          ...answered(g),
+          strategy: 'exclusive',
+          children: [
+            { ...answer, text: 'first' },
+            { ...answer, callsTool: true, text: 'late', ends: 'errors' },
+          ],
         }),
       },
       {

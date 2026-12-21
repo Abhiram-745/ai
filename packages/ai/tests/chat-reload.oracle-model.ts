@@ -286,6 +286,9 @@ export interface History {
    * drops each marked chunk from the stream, as `withSandbox` does. The
    * client reads the log: the first host's chunks, then the second host's. */
   takeover: number | null
+  /** On a takeover, the adapter sends RUN_STARTED at the start of each model
+   * call; with false it sends none, so chat() makes the run's own. */
+  runStarted: boolean
 }
 
 /** The user's answer to the gate call's approval, and the value the gate
@@ -648,6 +651,7 @@ export const history: fc.Arbitrary<History> = fc.record({
     { arbitrary: fc.constant(null), weight: 4 },
     { arbitrary: fc.integer({ min: 1, max: 12 }), weight: 1 },
   ),
+  runStarted: fc.boolean(),
   approval: fc.option(
     fc.oneof(
       fc.record({
@@ -975,6 +979,7 @@ const STATES = [
   'stored structured-output row with a block order',
   'request sends the transcript the server stored',
   'takeover replays the first model call',
+  'takeover of an adapter that sends no RUN_STARTED',
 ] as const
 
 const isObject = (value: Json): value is { [k: string]: Json } =>
@@ -1112,6 +1117,7 @@ function reachedStates(planned: History): Array<string> {
   if (odd?.blockOrder && ends) states.push(STATES[65])
   if (sendsServerThread(planned)) states.push(STATES[66])
   if (replaysFirstCall(planned)) states.push(STATES[67])
+  if (replaysFirstCall(planned) && !planned.runStarted) states.push(STATES[68])
   if (plan.rounds.some((r) => r.cut)) states.push(STATES[37])
   if (roundsBeforeStop(planned) !== null && plan.rounds.at(-1)?.cut)
     states.push(STATES[38])
@@ -2274,6 +2280,25 @@ const constructedHistories = [
       rounds,
       ending: end,
       takeover,
+      runStarted: true,
+    }),
+  })),
+  // The adapter sends no RUN_STARTED: the log's RUN_STARTED is the one the
+  // first host's chat() made, before the first stored chunk.
+  ...(
+    [
+      [1, []],
+      [2, [answered]],
+    ] satisfies Array<[number, Array<Round>]>
+  ).map(([takeover, rounds], n) => ({
+    name: `a takeover of an adapter that sends no RUN_STARTED ${n + 1}`,
+    enters: [STATES[67], STATES[68]],
+    build: (g: History): History => ({
+      ...g,
+      rounds,
+      ending: plainAnswer,
+      takeover,
+      runStarted: false,
     }),
   })),
   {
@@ -2327,6 +2352,7 @@ const withApproval = (c: { name: string }, built: History): History => ({
     : false,
   // A takeover runs the first request twice.
   takeover: c.name.startsWith('a takeover') ? built.takeover : null,
+  runStarted: c.name.startsWith('a takeover') ? built.runStarted : true,
 })
 
 export const constructed = constructedHistories.map((c) =>
@@ -3033,6 +3059,17 @@ function asRealAdapter(
   return adapter
 }
 
+/** A takeover's adapter that sends no RUN_STARTED, as the plan says. */
+function withoutRunStarted(plan: History, adapter: AnyTextAdapter) {
+  if (plan.runStarted || !replaysFirstCall(plan)) return adapter
+  const silent: AnyTextAdapter = Object.create(adapter)
+  silent.chatStream = async function* (options) {
+    for await (const chunk of adapter.chatStream.call(this, options))
+      if (chunk.type !== EventType.RUN_STARTED) yield chunk
+  }
+  return silent
+}
+
 /** The middleware of a takeover's second host: a chunk marked as the replay
  * of a stored one is in the log already, so the stream drops it, as
  * `withSandbox` does. */
@@ -3424,20 +3461,23 @@ async function runAndReload(
       fake: ReturnType<typeof fakeText>,
       onInput: (messages: ReadonlyArray<ModelMessage>) => void,
     ) =>
-      asRealAdapter(
-        fake,
-        [
-          ...Array.from({ length: gateCalls(plan) }, () => noBlocks),
-          ...plan.rounds,
-          plan.ending,
-          ...(cancelsClient(plan) ? [noBlocks] : []),
-        ],
-        plan.ending.structured,
-        plan.adapterSteps,
-        plan.plainIds,
-        plan.harnessChild,
-        gateCalls(plan) + 1,
-        onInput,
+      withoutRunStarted(
+        plan,
+        asRealAdapter(
+          fake,
+          [
+            ...Array.from({ length: gateCalls(plan) }, () => noBlocks),
+            ...plan.rounds,
+            plan.ending,
+            ...(cancelsClient(plan) ? [noBlocks] : []),
+          ],
+          plan.ending.structured,
+          plan.adapterSteps,
+          plan.plainIds,
+          plan.harnessChild,
+          gateCalls(plan) + 1,
+          onInput,
+        ),
       )
     // The tool rows the model gets, by tool call id.
     const live = adapterOf(host(), (messages) =>
@@ -3509,11 +3549,9 @@ async function runAndReload(
       if (chunk.type === 'RUN_FINISHED' && chunk.outcome?.type === 'interrupt')
         interrupts = chunk.outcome.interrupts
       const event = lifecycleEvent(chunk)
-      if (
-        event !== undefined &&
-        !(event === 'output' && lifecycle.at(-1) === event)
-      )
-        lifecycle.push(event)
+      const repeats =
+        (event === 'output' || event === 'event') && lifecycle.at(-1) === event
+      if (!repeats) lifecycle.push(event)
       processor.processChunk(chunk)
       if (chunk.type === 'TOOL_CALL_RESULT') showOutput(chunk.toolCallId)
       if (chunk.type === 'CUSTOM' && chunk.name === 'ui-resource')
@@ -3674,6 +3712,27 @@ async function runAndReload(
   observe('stream lifecycle', lifecycle)
   observe('model inputs', modelInputs)
   if (reads('live chat')) observe('live chat', data(processor.getMessages()))
+  // The user's message as the client's chat sends it back.
+  if (reads('chat user content'))
+    observe(
+      'chat user content',
+      data(
+        convertMessagesToModelMessages(processor.getMessages())
+          .filter((m) => m.role === 'user')
+          .at(-1)?.content ?? null,
+      ),
+    )
+  // A failed run stores no transcript: the client's chat, sent back, is the
+  // stored row of the failed call.
+  if (lastCallFails(plan) && reads('failed chat reload'))
+    observe(
+      'failed chat reload',
+      data(
+        modelMessagesToUIMessages(
+          convertMessagesToModelMessages(processor.getMessages()),
+        ),
+      ),
+    )
   // The chat a UI shows is the last onMessagesChange payload.
   if (reads('shown chat')) observe('shown chat', data(shown ?? []))
   observe('shown outputs', shownOutputs)
@@ -3767,12 +3826,12 @@ const MODEL_OUTPUT: ReadonlySet<string> = new Set([
 /**
  * A public chunk as the step law reads it: the run and step events with
  * their names and the step's finish reason, `output` for a model event, and
- * nothing for the rest (tool results, custom events).
+ * `event` for the rest (tool results, custom events, a child's events).
  */
-function lifecycleEvent(chunk: StreamChunk): string | undefined {
-  // A child's events are the child's lifecycle, not the parent run's.
+function lifecycleEvent(chunk: StreamChunk) {
+  // A child's events are the child's lifecycle, not the parent run's steps.
   if ('subagentRunId' in chunk && chunk.subagentRunId !== undefined)
-    return undefined
+    return 'event'
   switch (chunk.type) {
     case EventType.RUN_STARTED:
     case EventType.RUN_FINISHED:
@@ -3785,7 +3844,7 @@ function lifecycleEvent(chunk: StreamChunk): string | undefined {
       return `${chunk.type} ${chunk.stepName} ${String(finishReason)}`
     }
     default:
-      return MODEL_OUTPUT.has(chunk.type) ? 'output' : undefined
+      return MODEL_OUTPUT.has(chunk.type) ? 'output' : 'event'
   }
 }
 

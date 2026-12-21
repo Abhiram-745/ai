@@ -677,3 +677,301 @@ oracleProperty<History, Expected>({
     },
   ],
 })
+
+// ---------------------------------------------------------------------------
+// The time of a snapshot row
+// ---------------------------------------------------------------------------
+
+/** A time on a snapshot row or on its tool-result part: a Date, the ISO
+ * text of one (as JSON turns a Date into text), text that is no time, or
+ * none. A wire row carries it in metadata.tanstack.createdAt, a row with
+ * UIMessage parts as its own createdAt. */
+type Stamp = 'date' | 'iso' | 'bad' | 'none'
+interface TimedRow {
+  form: 'wire' | 'parts'
+  /** The row's own createdAt. */
+  row: Stamp
+  /** The createdAt of the tool-result part that a parts row holds. */
+  result: Stamp
+}
+interface TimedHistory {
+  rows: Array<TimedRow>
+}
+
+const AT = '2026-08-20T00:00:00.000Z'
+
+const stamp = fc.constantFrom<Stamp>('date', 'iso', 'bad', 'none')
+const timedHistory: fc.Arbitrary<TimedHistory> = fc.record({
+  rows: fc.array(
+    fc.record({
+      form: fc.constantFrom('wire', 'parts'),
+      row: stamp,
+      result: stamp,
+    }),
+    {
+      minLength: 1,
+      maxLength: 3,
+    },
+  ),
+})
+
+const TIME_STATES = [
+  'a row time as ISO text',
+  'a row time as a Date',
+  'a row time that is no time',
+  'a tool-result time as ISO text',
+  'a tool-result time as a Date',
+  'a tool-result time that is no time',
+] as const
+
+function timeStates(plan: TimedHistory) {
+  const rows = plan.rows
+  const results = rows.filter((r) => r.form === 'parts')
+  const reached: Record<(typeof TIME_STATES)[number], boolean> = {
+    [TIME_STATES[0]]: rows.some((r) => r.row === 'iso'),
+    [TIME_STATES[1]]: rows.some((r) => r.row === 'date'),
+    [TIME_STATES[2]]: rows.some((r) => r.row === 'bad'),
+    [TIME_STATES[3]]: results.some((r) => r.result === 'iso'),
+    [TIME_STATES[4]]: results.some((r) => r.result === 'date'),
+    [TIME_STATES[5]]: results.some((r) => r.result === 'bad'),
+  }
+  return TIME_STATES.filter((state) => reached[state])
+}
+
+/** The time that shows: the stored time for a Date or its text, none for
+ * text that is no time. A row with no time is not judged. */
+const shownTime = (value: Stamp) =>
+  value === 'date' || value === 'iso' ? AT : value === 'bad' ? null : undefined
+
+interface TimesExpected {
+  rows: Array<{ id: string; at?: string | null; result?: string | null }>
+}
+
+function timesModel(plan: TimedHistory): TimesExpected {
+  return {
+    rows: plan.rows.map((r, index) => ({
+      id: rowId(index),
+      ...(shownTime(r.row) !== undefined && { at: shownTime(r.row) }),
+      ...(r.form === 'parts' && { result: shownTime(r.result) ?? null }),
+    })),
+  }
+}
+
+const stampValue = (value: Stamp) =>
+  value === 'date'
+    ? new Date(AT)
+    : value === 'iso'
+      ? AT
+      : value === 'bad'
+        ? 'not-a-date'
+        : undefined
+
+function timedRow(r: TimedRow, index: number): WireMessage {
+  const at = stampValue(r.row)
+  const resultAt = stampValue(r.result)
+  const own = at === undefined ? {} : { createdAt: at }
+  // An AG-UI row has no createdAt: the wire carries it in the row's
+  // metadata.tanstack.createdAt.
+  if (r.form === 'wire')
+    return {
+      id: rowId(index),
+      role: 'assistant',
+      content: 'hi',
+      ...(at !== undefined && { metadata: { tanstack: { createdAt: at } } }),
+    }
+  // A UIMessage row rides `parts` and createdAt as extra keys, the way a
+  // TanStack server echoes UIMessages.
+  const echoed = {
+    id: rowId(index),
+    role: 'assistant' as const,
+    parts: [
+      { type: 'text' as const, content: 'restored' },
+      {
+        type: 'tool-result' as const,
+        toolCallId: `call-${index}`,
+        content: 'ok',
+        state: 'complete' as const,
+        ...(resultAt !== undefined && { createdAt: resultAt }),
+      },
+    ],
+    ...own,
+  }
+  return echoed
+}
+
+/** A Date as its ISO text; anything else as it is, for the record. */
+const timeOf = (value: unknown) =>
+  value instanceof Date
+    ? value.toISOString()
+    : value === undefined
+      ? null
+      : `not a Date: ${String(value)}`
+
+function timesDriver(
+  plan: TimedHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  const processor = new StreamProcessor()
+  try {
+    processor.processChunk({
+      type: EventType.MESSAGES_SNAPSHOT,
+      timestamp: 0,
+      messages: plan.rows.map(timedRow),
+    })
+  } catch (error) {
+    observe('snapshot error', errorText(error))
+    return
+  }
+  observe(
+    'restored times',
+    processor.getMessages().map((m) => ({
+      id: m.id,
+      at: timeOf(m.createdAt),
+      results: m.parts.flatMap((p) =>
+        p.type === 'tool-result' ? [timeOf(p.createdAt)] : [],
+      ),
+    })),
+  )
+}
+
+const TIMES = "a snapshot row's createdAt survives into the live message"
+
+type RestoredTimes = Array<{
+  id: string
+  at: string | null
+  results: Array<string | null>
+}>
+
+oracleProperty<TimedHistory, TimesExpected>({
+  id: 'chat-snapshot/created-at',
+  law: {
+    statement:
+      'For every MESSAGES_SNAPSHOT row, the createdAt of the row and of each tool-result part it holds shows on the live message as the same Date, when it is a Date or the ISO text of one; a createdAt that is text but no time is dropped.',
+    authority:
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a MESSAGES_SNAPSHOT row\'s createdAt survives into the live message. stream-processor.test.ts: "normalizes nested dates on snapshot existing tool-result parts". messages.ts coerceCreatedAt: JSON.stringify turns a Date into a string, so persistence reload and the AG-UI wire both land as strings. 2026-12-15 (L10): a createdAt that is no time is dropped.',
+    limits:
+      'A row with no createdAt is not judged: the live chat stamps its own clock. One tool-result part per parts row. Numbers and null as times are not generated (L10 drops them too).',
+  },
+  owns: [
+    'src/activities/chat/messages.ts#normalizeMessagePart',
+    'src/activities/chat/messages.ts#applySnapshotMetadata',
+  ],
+  histories: {
+    arbitrary: timedHistory,
+    states: [...TIME_STATES],
+    runs: 60,
+    fixedSeeds: [20261218],
+    constructed: [
+      {
+        // The authority test: one result time as text, one that is no time.
+        name: 'two tool-result times, one that is no time',
+        enters: [TIME_STATES[3], TIME_STATES[5]],
+        build: (): TimedHistory => ({
+          rows: [
+            { form: 'parts', row: 'none', result: 'iso' },
+            { form: 'parts', row: 'none', result: 'bad' },
+          ],
+        }),
+      },
+      {
+        name: 'row times as a Date, as text and as no time',
+        enters: [
+          TIME_STATES[0],
+          TIME_STATES[1],
+          TIME_STATES[2],
+          TIME_STATES[4],
+        ],
+        build: (): TimedHistory => ({
+          rows: [
+            { form: 'wire', row: 'iso', result: 'none' },
+            { form: 'parts', row: 'date', result: 'date' },
+            { form: 'wire', row: 'bad', result: 'none' },
+          ],
+        }),
+      },
+    ],
+  },
+  model: timesModel,
+  driver: timesDriver,
+  reached: (plan: TimedHistory) => timeStates(plan),
+  check: (_plan, observations, expected) => {
+    const error = seen(observations, 'snapshot error')
+    if (error)
+      return violation(
+        'snapshot error',
+        `the snapshot threw: ${String(error.value)}`,
+        TIMES,
+      )
+    const restored = seen(observations, 'restored times')
+      ?.value as RestoredTimes
+    for (const owed of expected.rows) {
+      const message = restored.find((m) => m.id === owed.id)
+      if (!message)
+        return violation(
+          'restored times',
+          `row ${owed.id} is missing after the snapshot`,
+          TIMES,
+        )
+      const verdict =
+        (owed.at !== undefined
+          ? differs(
+              'restored times',
+              TIMES,
+              message.at,
+              owed.at,
+              `row ${owed.id}: the row's time`,
+            )
+          : undefined) ??
+        (owed.result !== undefined
+          ? differs(
+              'restored times',
+              TIMES,
+              message.results,
+              [owed.result],
+              `row ${owed.id}: the tool-result time`,
+            )
+          : undefined)
+      if (verdict) return verdict
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: 'a tool-result time stays text',
+      law: TIMES,
+      history: { constructed: 'two tool-result times, one that is no time' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'restored times'
+            ? {
+                ...o,
+                value: (o.value as RestoredTimes).map((m) => ({
+                  ...m,
+                  results: m.results.map((r) =>
+                    r === AT ? `not a Date: ${AT}` : r,
+                  ),
+                })),
+              }
+            : o,
+        ),
+    },
+    {
+      name: 'a row time that is no time stays',
+      law: TIMES,
+      history: { constructed: 'row times as a Date, as text and as no time' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'restored times'
+            ? {
+                ...o,
+                value: (o.value as RestoredTimes).map((m) =>
+                  m.id === rowId(2)
+                    ? { ...m, at: 'not a Date: not-a-date' }
+                    : m,
+                ),
+              }
+            : o,
+        ),
+    },
+  ],
+})

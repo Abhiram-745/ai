@@ -263,7 +263,11 @@ describe('subagent interrupts', () => {
     expect(childParts).toContainEqual({ type: 'text', content: 'Deleted a' })
   })
 
-  it('stops a waiting routed child when its sibling fails the run', async () => {
+  /**
+   * A routed run of the cleaner, which waits for an approval, and a sibling
+   * that throws. Returns the stream and the cleaner's subagentRunId.
+   */
+  async function cleanerBesideBreaker() {
     const { agent } = cleanerAgent()
     const breaker = defineAgent({
       name: 'breaker',
@@ -273,7 +277,6 @@ describe('subagent interrupts', () => {
       },
     })
     const parent = createMockAdapter({ iterations: [] }).adapter
-
     const chunks = await collectChunks(
       chat({
         adapter: parent,
@@ -286,7 +289,6 @@ describe('subagent interrupts', () => {
         },
       }) as AsyncIterable<StreamChunk>,
     )
-
     const cleanerStart = chunks.find(
       (chunk) =>
         chunk.type === EventType.SUBAGENT_STARTED && chunk.name === 'cleaner',
@@ -295,6 +297,12 @@ describe('subagent interrupts', () => {
       cleanerStart?.type === EventType.SUBAGENT_STARTED
         ? cleanerStart.subagentRunId
         : ''
+    return { chunks, cleanerId }
+  }
+
+  it('stops a waiting routed child when its sibling fails the run', async () => {
+    const { chunks, cleanerId } = await cleanerBesideBreaker()
+
     // The failure ends the run, so nobody can answer the cleaner's approval.
     expect(
       chunks.filter(
@@ -307,6 +315,47 @@ describe('subagent interrupts', () => {
       type: EventType.RUN_ERROR,
       message: 'breaker broke',
     })
+  })
+
+  it('cancels the waiting call of a routed child that it stops', async () => {
+    const { chunks, cleanerId } = await cleanerBesideBreaker()
+
+    const cancelled = chunks.findIndex(
+      (chunk) =>
+        chunk.type === EventType.TOOL_CALL_RESULT &&
+        chunk.toolCallId === 'call_c',
+    )
+    const stopped = chunks.findIndex(
+      (chunk) =>
+        chunk.type === EventType.SUBAGENT_ERROR &&
+        chunk.subagentRunId === cleanerId,
+    )
+    expect(chunks[cancelled]).toMatchObject({ subagentRunId: cleanerId })
+    expect(tanstackMetadata(chunks[cancelled])).toMatchObject({
+      state: 'output-error',
+      toolResultOutcome: 'cancelled',
+    })
+    // A stopped card ignores later events, so the result goes first.
+    expect(cancelled).toBeLessThan(stopped)
+
+    const processor = new StreamProcessor({ initialMessages: [user] })
+    replay(processor, chunks)
+    const parts = cardOf(processor.getMessages()).subagent.messages.flatMap(
+      (message) => message.parts,
+    )
+    expect(parts).toContainEqual(
+      expect.objectContaining({
+        type: 'tool-result',
+        toolCallId: 'call_c',
+        outcome: 'cancelled',
+      }),
+    )
+    expect(
+      parts.some(
+        (part) =>
+          part.type === 'tool-call' && part.state === 'approval-requested',
+      ),
+    ).toBe(false)
   })
 
   it('rejects a child resume that has no parentRunId', async () => {

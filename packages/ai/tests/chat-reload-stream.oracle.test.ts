@@ -314,9 +314,9 @@ oracleProperty<History, Expected>({
   id: 'chat-reload/model-call-steps',
   law: {
     statement:
-      "For every chat() run, the public stream starts with its one RUN_STARTED, and each model call that sends output is one AG-UI step: STEP_STARTED before its first model event, its model events inside, and STEP_FINISHED with the same stepName and the call finish reason before the next step or RUN_FINISHED. On a durable takeover the stream is the event log the client reads: the first host's chunks, then each chunk the second host does not mark as stored.",
+      "For every chat() run, the public stream starts with its one RUN_STARTED, so every event of the run comes after it, also in a resumed request; and each model call that sends output is one AG-UI step: STEP_STARTED before its first model event, its model events inside, and STEP_FINISHED with the same stepName and the call finish reason before the next step or RUN_FINISHED. On a durable takeover the stream is the event log the client reads: the first host's chunks, then each chunk the second host does not mark as stored; the log has one RUN_STARTED also when the adapter sends none.",
     authority:
-      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts).',
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): in a resumed request RUN_STARTED comes first; every event of a run comes after its RUN_STARTED; the histories include a takeover of an adapter that sends no RUN_STARTED. 2026-12-16: this law is adopted; chat() emits STEP_STARTED / STEP_FINISHED around each model call, with that call finishReason, model and responseId on STEP_FINISHED, drops the step events an adapter sends itself, and StreamProcessor seals an assistant message on STEP_FINISHED. 2026-12-15: RUN_STARTED comes first, also in outputSchema runs. TextEngine.modelStep: on a takeover, a step event that a stored chunk opens or closes is in the event log too, so the log does not get it a second time (test "marks the step events of a replayed stored prefix as stored too" in chat.test.ts).',
     limits: [
       'A failed model call ends the run with RUN_ERROR and no STEP_FINISHED; only the last model call of a run fails in these histories. A takeover replays the first model call of the first request, and the log ends right after one of its chunks. A log that ends with a step event the first host saved before the next chunk is not generated: the second host sends that step event again, so the log has it twice (waiting for the maintainer).',
       CROWDED_CHAT_LIMIT,
@@ -335,7 +335,9 @@ oracleProperty<History, Expected>({
     const fail = (why: string) => violation('stream lifecycle', why, STEPS)
     const starts = events.filter((event) => event === 'RUN_STARTED').length
     if (events[0] !== 'RUN_STARTED' || starts !== 1)
-      return fail('the stream does not start with its one RUN_STARTED')
+      return fail(
+        `the stream does not start with its one RUN_STARTED: ${events.slice(0, 3).join(', ')}`,
+      )
     let open: string | null = null
     const names = new Set<string>()
     const reasons: Array<string> = []
@@ -385,6 +387,20 @@ oracleProperty<History, Expected>({
           events.splice(start + 1, 0, moved ?? '')
           return { ...o, value: events }
         }),
+    },
+    {
+      // A resumed request sends the answered call's result first.
+      name: 'a resumed tool result comes before RUN_STARTED',
+      law: STEPS,
+      history: {
+        constructed: 'the user answers an approval in a server thread 1',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'stream lifecycle'
+            ? { ...o, value: ['event', ...(o.value as Array<string>)] }
+            : o,
+        ),
     },
     {
       // The second host sends a step the log holds already.
@@ -491,6 +507,8 @@ oracleProperty<History, Expected>({
   },
   owns: [
     'src/activities/chat/index.ts#TextEngine.addTerminalAssistantMessages',
+    // A harness child can run in the structured-output call too.
+    'src/activities/chat/index.ts#TextEngine.runStructuredFinalization',
   ],
   ...reading('run errors', 'live chat', 'stored transcript'),
   check: (plan, observations, expected) => {

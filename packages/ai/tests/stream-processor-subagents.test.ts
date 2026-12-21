@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { StreamProcessor } from '../src/activities/chat/stream/processor'
+import { uiMessagesToWire } from '../src/utilities/ag-ui-wire'
 import { ev } from './test-utils'
 import { EventType } from '../src/types'
 import type {
@@ -557,6 +558,26 @@ describe('StreamProcessor routed subagent host', () => {
       error: { message: 'Stopped' },
     })
     expect(card.subagent).not.toHaveProperty('interruptIds')
+  })
+
+  it('keeps the run of a card when a server echoes the chat', () => {
+    const processor = new StreamProcessor()
+    processor.processChunk(ev.runStarted('run-7'))
+    processor.processChunk(started({ parentMessageId: 'assistant:run-7' }))
+    processor.processChunk(finished())
+    // A server sends the client's chat back while the run goes on.
+    processor.processChunk({
+      type: EventType.MESSAGES_SNAPSHOT,
+      messages: uiMessagesToWire(processor.getMessages()),
+      timestamp: Date.now(),
+    })
+
+    const card = processor
+      .getMessages()
+      .flatMap((message) => message.parts)
+      .find((part) => part.type === 'subagent')
+    if (card?.type !== 'subagent') throw new Error('expected a card')
+    expect(card.subagent).toMatchObject({ id: 'sub-1', parentRunId: 'run-7' })
   })
 
   it('names the run of a child that a later model call starts', () => {

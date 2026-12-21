@@ -422,6 +422,66 @@ oracleProperty<History, Expected>({
   ],
 })
 
+const USER_CONTENT =
+  "the user's content reaches the model as the client sent it"
+
+oracleProperty<History, Expected>({
+  id: 'chat-reload/user-content',
+  law: {
+    statement:
+      "For every chat the client sends back, the user's message reaches the model (and the stored row) with one text part as its string (null when empty), and with several text parts or any media as parts.",
+    authority:
+      'Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-15 (third round, B8): a text-only user message with more than one text part stays an array of text parts when it goes to the model; one text part still becomes a string. messages.ts userContent.',
+    limits:
+      'The last user message of the chat only. A user message with no parts is not generated.',
+  },
+  owns: ['src/activities/chat/messages.ts#userContent'],
+  ...reading('run errors', 'chat user content'),
+  histories: enteringOnly('multimodal user message'),
+  check: (plan, observations, expected) => {
+    const failed = setupFailure(observations, USER_CONTENT, expected)
+    if (failed) return failed
+    const parts =
+      typeof plan.user === 'string'
+        ? [{ type: 'text', content: plan.user }]
+        : plan.user
+    const [first] = parts
+    const owed =
+      parts.length === 1 && first?.type === 'text'
+        ? String(first.content) || null
+        : 'parts'
+    const content = seen(observations, 'chat user content')?.value
+    const shown =
+      typeof content === 'string' || content === null ? content : 'parts'
+    return (
+      differs(
+        'chat user content',
+        USER_CONTENT,
+        shown,
+        owed,
+        "the user's content does not reach the model as the client sent it",
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      // The bug B8 fixed: the parts become one string.
+      name: 'several text parts reach the model as one string',
+      law: USER_CONTENT,
+      history: {
+        constructed:
+          'a user message of two text parts while a client call waits',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'chat user content'
+            ? { ...o, value: 'looklook' }
+            : o,
+        ),
+    },
+  ],
+})
+
 const STORED_ROWS = 'a stored row has no empty thinking list'
 
 oracleProperty<History, Expected>({

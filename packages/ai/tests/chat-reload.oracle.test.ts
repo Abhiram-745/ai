@@ -71,6 +71,7 @@ import { differs, oracleProperty, pass, violation } from '@tanstack/oracles'
 import {
   CROWDED_CHAT_LIMIT,
   clientCallId,
+  enteringOnly,
   lastCallFails,
   model,
   reading,
@@ -130,6 +131,123 @@ const outputsOf = (messages: Chat) =>
 
 const RELOAD_EQUALS_LIVE = 'reload equals live'
 
+const FAILED_CALL = "a failed call's message carries the error, live and stored"
+
+/** The assistant messages that carry the error of a failed call. */
+const failedMessages = (chat: Chat) =>
+  chat.filter((m) => m.metadata?.tanstack?.stopReason === 'error')
+
+/** A chat without its subagent cards: the stored row of the client's chat
+ * holds no harness card, and a failed blank message stays. */
+const withoutCards = (chat: Chat) =>
+  withoutLiveOnlyHints(
+    chat.map((m) => ({
+      ...m,
+      parts: m.parts.filter((part) => part.type !== 'subagent'),
+    })),
+  )
+
+oracleProperty<History, Expected>({
+  id: 'chat-reload/failed-call',
+  law: {
+    statement:
+      "For every chat() run whose last model call fails, the live chat ends with that call's message, marked with metadata.tanstack.stopReason 'error', and no other message carries the mark; the message holds the output the call sent before it failed, and is empty only when the call sent none. The stored row that the client's chat makes of it (convertMessagesToModelMessages) reloads (modelMessagesToUIMessages) as the same chat.",
+    authority:
+      "Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (seventeenth round): a new law on the stored row (and reload) of a failed call. StreamProcessor.handleRunErrorEvent: an open placeholder is the failed call's message and keeps its name, and the messages of the failed call are marked so replay drops them. 2026-12-17 (eleventh round): finalizeStream keeps a blank message on a failed run so the UI can show the error.",
+    limits: [
+      "Only the last model call of a run fails, after the output its ending plans. The stored row is the client's chat sent back (a failed run calls onError, so chat() stores no transcript); the reload leaves out the live-only hints.",
+      CROWDED_CHAT_LIMIT,
+    ].join(' '),
+  },
+  owns: [
+    'src/activities/chat/stream/processor.ts#StreamProcessor.handleRunErrorEvent',
+  ],
+  ...reading('run errors', 'live chat', 'failed chat reload'),
+  histories: enteringOnly('last model call fails'),
+  check: (plan, observations, expected) => {
+    const failed = setupFailure(observations, FAILED_CALL, expected)
+    if (failed) return failed
+    // A cut tool turn can stop the loop before the failing call runs.
+    if (expected.runErrors.length === 0) return pass
+    const live = seen(observations, 'live chat')?.value as Chat
+    const marked = failedMessages(live)
+    const last = live.at(-1)
+    if (marked.length !== 1 || marked[0] !== last)
+      return violation(
+        'live chat',
+        `the error mark is on ${marked.map((m) => m.id).join(', ') || 'no message'}, not on the last message alone`,
+        FAILED_CALL,
+      )
+    const { thinking, redacted, text, after, clientCalls } = plan.ending
+    const sent =
+      [thinking, redacted, text, after].some((value) => value !== null) ||
+      clientCalls.length > 0
+    if (sent && last?.parts.length === 0)
+      return violation(
+        'live chat',
+        "the failed call's message lost the output the call sent",
+        FAILED_CALL,
+      )
+    return (
+      differs(
+        'failed chat reload',
+        FAILED_CALL,
+        withoutCards(
+          (seen(observations, 'failed chat reload')?.value as
+            | Chat
+            | undefined) ?? [],
+        ),
+        withoutCards(live),
+        'the stored row of the failed call does not reload as the live chat',
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      // A new empty message takes the error of the call.
+      name: 'the error lands on a new empty message',
+      law: FAILED_CALL,
+      history: { constructed: 'the last model call fails after its text 1' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'live chat'
+            ? {
+                ...o,
+                value: [
+                  ...(o.value as Chat),
+                  {
+                    id: 'msg-error',
+                    role: 'assistant',
+                    parts: [],
+                    metadata: { tanstack: { stopReason: 'error' } },
+                  },
+                ],
+              }
+            : o,
+        ),
+    },
+    {
+      name: 'the stored row of the failed call loses its mark',
+      law: FAILED_CALL,
+      history: { constructed: 'the last model call fails after its text 1' },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'failed chat reload'
+            ? {
+                ...o,
+                value: JSON.parse(
+                  JSON.stringify(o.value).replaceAll(
+                    '"stopReason":"error"',
+                    '"stopReason":"done"',
+                  ),
+                ),
+              }
+            : o,
+        ),
+    },
+  ],
+})
+
 const OUTPUT_KEEPS_TYPE = 'tool output keeps its value and type'
 
 const SECOND_RELOAD = 'a second reload changes nothing'
@@ -157,6 +275,14 @@ oracleProperty<History, Expected>({
     'src/activities/chat/index.ts#TextEngine.buildToolResultChunks',
     'src/activities/chat/stream/processor.ts#withApprovalAnswers',
     'src/activities/chat/index.ts#TextEngine.checkForPendingToolCalls',
+    // The agent loop: loop stops, cut tool turns and a streamed structured
+    // finalization mark the stored rows that the reload shows.
+    'src/activities/chat/index.ts#TextEngine.runSteps',
+    'src/activities/chat/index.ts#TextEngine.processToolCalls',
+    'src/activities/chat/index.ts#TextEngine.beginIteration',
+    // A client-answered run stores the conversion of the live chat: a
+    // harness card stays a card, not text (decision, 2026-12-16).
+    'src/activities/chat/messages.ts#historyTextFromParts',
   ],
   ...reading(
     'run errors',

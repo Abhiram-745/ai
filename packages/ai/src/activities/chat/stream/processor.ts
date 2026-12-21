@@ -286,14 +286,14 @@ function withApprovalAnswers(messages: Array<UIMessage>): Array<UIMessage> {
 
 /**
  * The parts with a child's card where the live chat put it: after the first
- * `after` parts that are not cards and the cards that follow them, and
- * before the tool results. The card of an agent tool call starts before its
- * result arrives.
+ * `after` parts that are not cards (all of them when absent) and the cards
+ * that follow them, and before the tool results. The card of an agent tool
+ * call starts before its result arrives.
  */
 function withCardAt(
   parts: Array<MessagePart>,
   card: SubagentPart,
-  after: number,
+  after?: number,
 ) {
   let own = 0
   let index = 0
@@ -1369,7 +1369,7 @@ export class StreamProcessor {
    * hydrate state from the existing message rather than creating a duplicate.
    */
   private ensureAssistantMessage(
-    preferredId?: string,
+    preferredId?: string | null,
     // False when `preferredId` names its own message (a tool call's
     // `parentMessageId`), so a different active message never takes it.
     fallbackToActive = true,
@@ -2186,9 +2186,16 @@ export class StreamProcessor {
       part: SubagentPart
       carried: boolean
       /** The message's own parts before the card in the live chat. */
-      after: number
+      after?: number
     }> = []
     const children = new Map<string, StreamProcessor>()
+    const liveCards = new Map(
+      prevMessages
+        .flatMap((message) => message.parts)
+        .flatMap((part) =>
+          part.type === 'subagent' ? [[part.subagent.id, part.subagent]] : [],
+        ),
+    )
     for (const group of groups) {
       const child = new StreamProcessor({ subagentRunId: group.id })
       child.processChunk({
@@ -2199,16 +2206,23 @@ export class StreamProcessor {
       children.set(group.id, child)
       const { placeholder: _placeholder, ...info } = group.info
       void _placeholder
+      // The wire carries no parentRunId: the card keeps the run that the
+      // live card named.
+      const parentRunId = liveCards.get(group.id)?.parentRunId
       cards.push({
         hostId: top
           .slice(0, group.hostIndex + 1)
           .findLast((message) => message.role === 'assistant')?.id,
         part: {
           type: 'subagent',
-          subagent: { ...info, id: group.id, messages: child.getMessages() },
+          subagent: {
+            ...info,
+            ...(parentRunId !== undefined && { parentRunId }),
+            id: group.id,
+            messages: child.getMessages(),
+          },
         },
         carried: false,
-        after: Infinity,
       })
     }
     const inSnapshot = new Set(groups.map((group) => group.id))
@@ -3313,13 +3327,12 @@ export class StreamProcessor {
       this.callMessageIds.has(runId) &&
       currentIds.size === 0
     // An open placeholder is the failed call's message: it keeps its name
-    // (a routed run's card host keeps the id chat() sent).
+    // (a routed run's card host keeps the id chat() sent). With neither, the
+    // error gets a new message.
     const messageId = discardedCall
       ? undefined
       : this.ensureAssistantMessage(
-          [...currentIds].at(-1) ??
-            this.pendingManualMessageId ??
-            generateMessageId(),
+          [...currentIds].at(-1) ?? this.pendingManualMessageId,
           false,
         ).messageId
     // Mark the messages of the failed call, so replay drops them.

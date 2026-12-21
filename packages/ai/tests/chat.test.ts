@@ -380,6 +380,47 @@ describe('chat()', () => {
             : [],
         ).toEqual(['approval_call_1'])
       })
+
+      it('sends no RUN_STARTED when the log holds the one chat() made for an adapter that sends none', async () => {
+        const chunks = await takeOver(
+          [
+            [
+              asStoredReplay(ev.toolStart('call_1', 'echo')),
+              ev.toolArgs('call_1', '{}'),
+              ev.runFinished('tool_calls'),
+            ],
+            [ev.textContent('Done'), ev.runFinished('stop')],
+          ],
+          [serverTool('echo', () => 'ok')],
+        )
+
+        expect(chunks.filter((c) => c.type === EventType.RUN_STARTED)).toEqual(
+          [],
+        )
+      })
+    })
+
+    it('starts the run with a RUN_STARTED of its own when the adapter sends none', async () => {
+      const { adapter } = createMockAdapter({
+        iterations: [[ev.textContent('Hi'), ev.runFinished('stop')]],
+      })
+
+      const chunks = await collectChunks(
+        chat({
+          threadId: 'thread-1',
+          runId: 'run-1',
+          adapter,
+          messages: [{ role: 'user', content: 'Hello' }],
+        }) as AsyncIterable<StreamChunk>,
+      )
+
+      expect(chunks[0]).toMatchObject({
+        type: EventType.RUN_STARTED,
+        runId: 'run-1',
+      })
+      expect(
+        chunks.filter((c) => c.type === EventType.RUN_STARTED),
+      ).toHaveLength(1)
     })
 
     it('should pass messages to the adapter', async () => {
@@ -3805,6 +3846,28 @@ describe('chat()', () => {
           c.type === EventType.TOOL_CALL_RESULT ? [c.toolCallId] : [],
         ),
       ).toEqual(['call_ask', 'call_gate'])
+    })
+
+    it('sends RUN_STARTED before the results of the calls it answers', async () => {
+      const { chunks } = await resumeStoredThread({
+        calls: [{ id: 'call_ask', name: 'askUser' }],
+        tools: [clientTool('askUser')],
+        resume: [
+          {
+            interruptId: 'client_tool_call_ask',
+            status: 'resolved',
+            payload: 'answer',
+          },
+        ],
+      })
+
+      expect(chunks.map((c) => c.type).slice(0, 2)).toEqual([
+        EventType.RUN_STARTED,
+        EventType.TOOL_CALL_RESULT,
+      ])
+      expect(
+        chunks.filter((c) => c.type === EventType.RUN_STARTED),
+      ).toMatchObject([{ runId: 'continuation-run' }])
     })
   })
 

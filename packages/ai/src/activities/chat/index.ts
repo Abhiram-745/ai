@@ -96,6 +96,7 @@ import {
   rebindInterrupts,
   spawnNamedAgents,
   stepInput,
+  cancelledCallEvent,
   stoppedEvent,
   subagentCallMessages,
   withChildUsage,
@@ -1228,6 +1229,9 @@ class TextEngine<
   private readonly lazyToolManager: LazyToolManager
   /** A public interruption terminal must always have this run's start event. */
   private hasPublicRunStarted = false
+  /** The run of the RUN_STARTED that chat() made, when the adapter sent none
+   * first. */
+  private syntheticRunId: string | undefined
   /** Model calls so far, for the AG-UI step names. */
   private modelCallCount = 0
   private readonly initialMessageCount: number
@@ -2466,6 +2470,7 @@ class TextEngine<
       if (isUnchangedActivityDelta(this.activities, raw)) continue
       if (isAdapterStep(raw) || isChildRunEvent(raw)) continue
 
+      yield* this.startRun(raw)
       yield* step.started(raw)
       yield* step.finished(raw)
       // A child's chunks belong to its card, never to this call's message.
@@ -2565,7 +2570,7 @@ class TextEngine<
         )) {
           restorePublicUsage(spec)
           if (spec.type === EventType.RUN_FINISHED) {
-            this.deferredModelRunFinishedChunks.push(spec)
+            this.deferredModelRunFinishedChunks.push(this.ofPublicRun(spec))
             continue
           }
           if (this.shouldDeferToolCallRunFinished(spec)) {
@@ -2576,24 +2581,11 @@ class TextEngine<
             if (this.hasPublicRunStarted) continue
             this.hasPublicRunStarted = true
           }
-          // An adapter can fail before it sends `RUN_STARTED`. The public
-          // stream still starts with one.
-          if (spec.type === EventType.RUN_ERROR) {
-            yield* this.emitSyntheticRunStarted(
-              this.createSyntheticFinishedEvent(),
-            )
-          }
           this.logger.output(`type=${spec.type}`, { chunk: spec })
           yield spec
           this.middlewareCtx.chunkIndex++
         }
       }
-      // On a takeover the event log holds the run's RUN_STARTED, also when
-      // middleware drops the stored copy (withSandbox does).
-      if (raw.type === EventType.RUN_STARTED && isStoredReplayChunk(raw)) {
-        this.hasPublicRunStarted = true
-      }
-
       if (raw.type === EventType.RUN_FINISHED) {
         await this.runOnUsageFromChunk(raw)
       }
@@ -2625,6 +2617,23 @@ class TextEngine<
    * is in the event log too (it went out just before that chunk), so it gets
    * the same mark: the log and the live stream do not get it a second time.
    */
+  /**
+   * The run's RUN_STARTED goes out before any other event of the run: the
+   * adapter's own, or one chat() makes when the adapter sends none (or fails
+   * first). On a takeover, a stored chunk means the event log holds the
+   * RUN_STARTED already, also when middleware drops the stored copy
+   * (withSandbox does).
+   */
+  private async *startRun(raw: AdapterYieldChunk) {
+    if (this.hasPublicRunStarted) return
+    if (isStoredReplayChunk(raw)) {
+      this.hasPublicRunStarted = true
+      return
+    }
+    if (raw.type === EventType.RUN_STARTED) return
+    yield* this.emitSyntheticRunStarted(this.createSyntheticFinishedEvent())
+  }
+
   private modelStep() {
     const engine = this
     const stepName = `model-call-${++this.modelCallCount}`
@@ -3257,6 +3266,9 @@ class TextEngine<
     }
 
     const finishEvent = this.createSyntheticFinishedEvent()
+    // The results of the calls this request answers are events of the run,
+    // so its RUN_STARTED goes first.
+    yield* this.emitSyntheticRunStarted(finishEvent)
 
     // Count is deduped so wait→resume after a live turn does not double-count.
     // Per-turn execution caps are app middleware via onBeforeToolCall skip.
@@ -3741,10 +3753,22 @@ class TextEngine<
     this.deferredModelRunFinishedChunks = []
   }
 
+  /**
+   * A model call's RUN_FINISHED names the run of the public RUN_STARTED. When
+   * chat() made that RUN_STARTED, an adapter can name another run.
+   */
+  private ofPublicRun(chunk: RunFinishedEvent) {
+    const runId = this.syntheticRunId
+    return runId === undefined || chunk.runId === runId
+      ? chunk
+      : { ...chunk, runId }
+  }
+
   private async *emitSyntheticRunStarted(
     finishEvent: RunFinishedEvent,
   ): AsyncGenerator<StreamChunk, void, void> {
     if (this.hasPublicRunStarted) return
+    this.syntheticRunId = finishEvent.runId
     yield* this.pipeThroughMiddleware({
       type: EventType.RUN_STARTED,
       runId: finishEvent.runId,
@@ -7741,16 +7765,29 @@ async function* runRoutedSubagents(
       )
       if (failure) {
         // The failure ends the run before the interrupts of the children
-        // that wait are stored, so nobody could answer them. Their cards stop
-        // too, in stream order: a nested child stops before its parent.
+        // that wait are stored, so nobody could answer them. Their waiting
+        // calls end cancelled, then their cards stop, in stream order: a
+        // nested child stops before its parent. A stopped card takes no
+        // later event.
         for (const chunk of stepChunks) {
           const waits =
             chunk.type === EventType.SUBAGENT_FINISHED &&
             chunk.outcome?.type === 'suspended'
           if (!waits) continue
-          const stopped = stoppedEvent(chunk.subagentRunId)
-          await subagentPersistence?.chunk({ threadId, runId, chunk: stopped })
-          yield stopped
+          const id = chunk.subagentRunId
+          const settle = [
+            ...sink.interrupts.flatMap((interrupt) =>
+              interrupt.subagentRunId === id &&
+              interrupt.toolCallId !== undefined
+                ? [cancelledCallEvent(id, interrupt.toolCallId)]
+                : [],
+            ),
+            stoppedEvent(id),
+          ]
+          for (const event of settle) {
+            await subagentPersistence?.chunk({ threadId, runId, chunk: event })
+            yield event
+          }
         }
         break
       }

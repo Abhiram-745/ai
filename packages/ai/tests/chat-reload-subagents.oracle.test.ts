@@ -94,6 +94,9 @@ interface NativeRun {
   /** After a handoff, main answers with a call of a tool that needs
    * approval, so the run waits. */
   mainWaits: boolean
+  /** A server echoes the client's chat as a MESSAGES_SNAPSHOT (the AG-UI
+   * wire of its UI messages) during a routed run, before main answers. */
+  echo: boolean
 }
 
 const nativeWords = fc.string({ unit: 'grapheme', minLength: 1, maxLength: 8 })
@@ -122,6 +125,7 @@ const nativeRun: fc.Arbitrary<NativeRun> = fc.record({
   mainText: nativeWords,
   split: fc.constant(false),
   mainWaits: fc.constant(false),
+  echo: fc.constant(false),
 })
 
 // The runs of the laws on where the cards sit and how they end: also a
@@ -137,6 +141,7 @@ const nativeRunWide: fc.Arbitrary<NativeRun> = fc.oneof(
     mainText: nativeWords,
     split: fc.constant(false),
     mainWaits: fc.constant(false),
+    echo: fc.boolean(),
   }),
   fc.record({
     strategy: fc.constant('handoff' as const),
@@ -145,6 +150,7 @@ const nativeRunWide: fc.Arbitrary<NativeRun> = fc.oneof(
     mainText: nativeWords,
     split: fc.constant(false),
     mainWaits: fc.boolean(),
+    echo: fc.boolean(),
   }),
   fc.record({
     strategy: fc.constant('tool' as const),
@@ -155,6 +161,7 @@ const nativeRunWide: fc.Arbitrary<NativeRun> = fc.oneof(
     mainText: nativeWords,
     split: fc.boolean(),
     mainWaits: fc.constant(false),
+    echo: fc.constant(false),
   }),
 )
 
@@ -199,6 +206,7 @@ const WIDE_STATES = [
   'main waits for an approval after a handoff',
   'a routed child waits for an approval',
   'a routed child waits beside one that fails',
+  'a server echoes the chat during a routed run',
 ] as const
 
 function nativeStates(plan: NativeRun): Array<string> {
@@ -227,6 +235,7 @@ function nativeStates(plan: NativeRun): Array<string> {
     ...(plan.strategy === 'handoff' && plan.mainWaits ? [WIDE_STATES[3]] : []),
     ...(routedWaits ? [WIDE_STATES[4]] : []),
     ...(routedWaits && failsRun(plan) ? [WIDE_STATES[5]] : []),
+    ...(plan.echo && plan.strategy !== 'tool' ? [WIDE_STATES[6]] : []),
   ]
 }
 
@@ -307,6 +316,7 @@ const wideConstructed = [
       nested: false,
       split: false,
       mainWaits: false,
+      echo: false,
     }),
   },
   {
@@ -319,6 +329,7 @@ const wideConstructed = [
       nested: false,
       split: false,
       mainWaits: false,
+      echo: false,
     }),
   },
   {
@@ -332,6 +343,7 @@ const wideConstructed = [
       mainText: 'Main',
       split: true,
       mainWaits: false,
+      echo: false,
     }),
   },
   {
@@ -346,6 +358,35 @@ const wideConstructed = [
       nested: false,
       split: false,
       mainWaits: true,
+      echo: false,
+    }),
+  },
+  {
+    // The echo holds the host row and the children's wire messages.
+    name: 'a server echoes the chat before main answers two children',
+    enters: [NATIVE_STATES[0], NATIVE_STATES[3], WIDE_STATES[6]],
+    build: (g: NativeRun): NativeRun => ({
+      ...g,
+      strategy: 'handoff',
+      children: [nativeAnswer, { ...nativeAnswer, thinks: true }],
+      nested: false,
+      mainText: 'Main',
+      split: false,
+      mainWaits: false,
+      echo: true,
+    }),
+  },
+  {
+    name: 'a server echoes the chat of a routed run with a grandchild',
+    enters: [NATIVE_STATES[1], NATIVE_STATES[4], WIDE_STATES[6]],
+    build: (g: NativeRun): NativeRun => ({
+      ...g,
+      strategy: 'exclusive',
+      children: [nativeAnswer],
+      nested: true,
+      split: false,
+      mainWaits: false,
+      echo: true,
     }),
   },
   {
@@ -359,6 +400,7 @@ const wideConstructed = [
       nested: false,
       split: false,
       mainWaits: false,
+      echo: false,
     }),
   },
   {
@@ -371,6 +413,7 @@ const wideConstructed = [
       nested: false,
       split: false,
       mainWaits: false,
+      echo: false,
     }),
   },
   {
@@ -394,6 +437,7 @@ const wideConstructed = [
       nested: false,
       split: false,
       mainWaits: false,
+      echo: false,
     }),
   },
 ]
@@ -419,18 +463,32 @@ interface CardEnd {
   name: string
   status: string
   interruptIds?: Array<string>
+  /** The child's calls that wait for an approval. */
+  waiting: Array<string>
+  /** The child's calls whose result says they were cancelled. */
+  cancelled: Array<string>
 }
 
 /** How each started child's card ends: a routed run that a child fails
- * settles the children that wait, so no card waits for an answer. */
+ * stops the children that wait, and cancels their waiting calls, so no card
+ * waits for an answer. */
 function nativeCardEnds(plan: NativeRun): Array<CardEnd> {
   const fails = failsRun(plan)
   return plan.children.slice(0, startedChildren(plan)).map((_, i) => {
     const name = nativeName(i)
     const ends = endsOf(plan, i)
-    if (ends === 'answers') return { name, status: 'finished' }
-    if (ends === 'fails' || fails) return { name, status: 'error' }
-    return { name, status: 'suspended', interruptIds: [`approval_${name}-ask`] }
+    const none = { waiting: [], cancelled: [] }
+    if (ends === 'answers') return { name, status: 'finished', ...none }
+    if (ends === 'fails') return { name, status: 'error', ...none }
+    const ask = `${name}-ask`
+    if (fails) return { name, status: 'error', waiting: [], cancelled: [ask] }
+    return {
+      name,
+      status: 'suspended',
+      interruptIds: [`approval_${ask}`],
+      waiting: [ask],
+      cancelled: [],
+    }
   })
 }
 
@@ -742,6 +800,7 @@ async function nativeDriver(
     // The children of this run, in the order they started.
     const starts: Array<string> = []
     const runErrors: Array<string> = []
+    let echoed = false
     let finishes = 0
     let transcript: Array<ModelMessage> = []
     try {
@@ -774,6 +833,20 @@ async function nativeDriver(
           chunk.parentSubagentRunId === undefined
         )
           starts.push(chunk.name)
+        // The echo comes after the children, before main's first event or
+        // the run's end: a chunk of the run that is no child's.
+        const isChildEvent =
+          ('subagentRunId' in chunk && chunk.subagentRunId !== undefined) ||
+          chunk.type === EventType.SUBAGENT_FINISHED ||
+          chunk.type === EventType.SUBAGENT_ERROR
+        if (plan.echo && !echoed && starts.length > 0 && !isChildEvent) {
+          echoed = true
+          processor.processChunk({
+            type: EventType.MESSAGES_SNAPSHOT,
+            messages: uiMessagesToWire(processor.getMessages()),
+            timestamp: 0,
+          })
+        }
         const event = nativeLifecycleEvent(chunk)
         if (event !== undefined) lifecycle.push(event)
         if (chunk.type === EventType.RUN_ERROR) runErrors.push(chunk.message)
@@ -904,6 +977,7 @@ const nativeWideShared = {
           ...c.build(g),
           split: false,
           mainWaits: false,
+          echo: false,
         }),
       })),
       ...wideConstructed,
@@ -1286,7 +1360,8 @@ function nativeCardEndsOf(live: Chat): Array<CardEnd> {
     .flatMap((m) => m.parts)
     .flatMap((p) => {
       if (p.type !== 'subagent') return []
-      const card = p.subagent as CardEnd
+      const card = p.subagent as CardEnd & { messages?: Chat }
+      const parts = (card.messages ?? []).flatMap((m) => m.parts)
       return [
         {
           name: card.name,
@@ -1294,6 +1369,16 @@ function nativeCardEndsOf(live: Chat): Array<CardEnd> {
           ...(card.interruptIds !== undefined && {
             interruptIds: card.interruptIds,
           }),
+          waiting: parts.flatMap((part) =>
+            part.type === 'tool-call' && part.state === 'approval-requested'
+              ? [String(part.id)]
+              : [],
+          ),
+          cancelled: parts.flatMap((part) =>
+            part.type === 'tool-result' && part.outcome === 'cancelled'
+              ? [String(part.toolCallId)]
+              : [],
+          ),
         },
       ]
     })
@@ -1324,11 +1409,11 @@ oracleProperty<NativeRun, NativeExpected>({
   id: 'chat-reload/subagent-card-end',
   law: {
     statement:
-      'For every chat() run with native subagents, each live card ends as its child ended: finished when the child answers, error when it fails, and suspended with the ids of its interrupts when it waits for an approval. When a routed child fails the run, every sibling that waits ends as error too, with no interrupts, so the live chat shows no prompt that nobody can answer.',
+      'For every chat() run with native subagents, each live card ends as its child ended: finished when the child answers, error when it fails, and suspended with the ids of its interrupts when it waits for an approval, its waiting call asking for that approval. When a routed child fails the run, every sibling that waits ends as error too, with no interrupts, and its waiting call ends with a cancelled result, so the live chat shows no prompt that nobody can answer.',
     authority:
-      "docs/chat/subagents.md: while the child waits, its card has status 'suspended' and interruptIds. docs/chat/subagents-advanced.md: part.subagent.status is 'running', 'finished', 'error', or 'suspended'. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (sixteenth round): when a routed run fails, @tanstack/ai settles the waiting siblings too (their cards end as failed or cancelled), so live shows no prompt that nobody can answer.",
+      "docs/chat/subagents.md: while the child waits, its card has status 'suspended' and interruptIds. docs/chat/subagents-advanced.md: part.subagent.status is 'running', 'finished', 'error', or 'suspended'. Decision by Alem Tuzlak (GitHub AlemTuzlak), 2026-12-17 (sixteenth round): when a routed run fails, @tanstack/ai settles the waiting siblings too (their cards end as failed or cancelled), so live shows no prompt that nobody can answer. 2026-12-17 (seventeenth round): when chat() stops a waiting child, it also emits a cancelled TOOL_CALL_RESULT for that child's waiting call.",
     limits:
-      "Runs as for where the cards sit, with routed children that answer, fail or wait for an approval. A settled card's error message is not checked; the decision names no text. A waiting grandchild is not generated (the grandchild answers).",
+      "Runs as for where the cards sit, with routed children that answer, fail or wait for an approval. A stopped card's error message and the cancelled result's text are not checked; the decisions name no text. A waiting grandchild is not generated (the grandchild answers).",
   },
   owns: [
     'src/activities/chat/index.ts#runRoutedSubagents',
@@ -1362,6 +1447,26 @@ oracleProperty<NativeRun, NativeExpected>({
         trace.map((o) =>
           o.checkpoint === 'live chat'
             ? { ...o, value: withWaitingCards(o.value as Chat) }
+            : o,
+        ),
+    },
+    {
+      // The stopped child's call keeps asking for the approval.
+      name: "a stopped child's call still asks for its approval",
+      law: NATIVE_CARD_END,
+      history: {
+        constructed:
+          'a routed child waits for an approval beside one that fails',
+      },
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === 'live chat'
+            ? {
+                ...o,
+                value: JSON.parse(
+                  JSON.stringify(o.value).replaceAll('"cancelled"', '"none"'),
+                ),
+              }
             : o,
         ),
     },
